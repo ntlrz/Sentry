@@ -42,6 +42,10 @@ def init_db():
                 stream_link TEXT,
                 team_a_roster TEXT,
                 team_b_roster TEXT,
+                match_maps TEXT,
+                match_vetoes TEXT,
+                reference_links TEXT,
+                crew_notice_message_id INTEGER,
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         """)
@@ -102,6 +106,14 @@ def init_db():
             conn.execute("ALTER TABLE events ADD COLUMN team_a_roster TEXT")
         if "team_b_roster" not in existing_columns:
             conn.execute("ALTER TABLE events ADD COLUMN team_b_roster TEXT")
+        if "match_maps" not in existing_columns:
+            conn.execute("ALTER TABLE events ADD COLUMN match_maps TEXT")
+        if "match_vetoes" not in existing_columns:
+            conn.execute("ALTER TABLE events ADD COLUMN match_vetoes TEXT")
+        if "reference_links" not in existing_columns:
+            conn.execute("ALTER TABLE events ADD COLUMN reference_links TEXT")
+        if "crew_notice_message_id" not in existing_columns:
+            conn.execute("ALTER TABLE events ADD COLUMN crew_notice_message_id INTEGER")
         conn.execute("""
             CREATE TABLE IF NOT EXISTS rsvps (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -132,6 +144,12 @@ def init_db():
             CREATE TABLE IF NOT EXISTS bot_presence (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 current_event_id INTEGER
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS crew_notice (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                notice_text TEXT NOT NULL DEFAULT ''
             )
         """)
         conn.commit()
@@ -462,6 +480,27 @@ def set_description_footer(text):
         conn.commit()
 
 
+def get_crew_notice():
+    with closing(sqlite3.connect(DB_PATH)) as conn:
+        row = conn.execute("SELECT notice_text FROM crew_notice WHERE id = 1").fetchone()
+        return row[0] if row else ""
+
+
+def set_crew_notice(text):
+    with closing(sqlite3.connect(DB_PATH)) as conn:
+        conn.execute(
+            "INSERT INTO crew_notice (id, notice_text) VALUES (1, ?) "
+            "ON CONFLICT(id) DO UPDATE SET notice_text = excluded.notice_text",
+            (text,),
+        )
+        conn.commit()
+
+
+def set_crew_notice_message_id(event_id, message_id):
+    with closing(sqlite3.connect(DB_PATH)) as conn:
+        conn.execute("UPDATE events SET crew_notice_message_id = ? WHERE id = ?", (message_id, event_id))
+        conn.commit()
+
 
 
 def upsert_event_log(event_id, map_name, logs_url):
@@ -482,6 +521,21 @@ def set_match_info(event_id, division, team_a, team_b, match_link, stream_link):
             "UPDATE events SET match_division = ?, team_a = ?, team_b = ?, match_link = ?, stream_link = ? WHERE id = ?",
             (division, team_a, team_b, match_link, stream_link, event_id),
         )
+        conn.commit()
+
+
+def set_match_maps(event_id, match_maps, match_vetoes):
+    with closing(sqlite3.connect(DB_PATH)) as conn:
+        conn.execute(
+            "UPDATE events SET match_maps = ?, match_vetoes = ? WHERE id = ?",
+            (match_maps, match_vetoes, event_id),
+        )
+        conn.commit()
+
+
+def set_reference_links(event_id, reference_links):
+    with closing(sqlite3.connect(DB_PATH)) as conn:
+        conn.execute("UPDATE events SET reference_links = ? WHERE id = ?", (reference_links, event_id))
         conn.commit()
 
 

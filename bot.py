@@ -2,24 +2,20 @@ import os
 import re
 import json
 import logging
-import requests
 import discord
 import io
-import traceback
 from urllib.parse import urlparse
 from typing import Optional
 from discord import app_commands
-from discord.ext import tasks
 from calendar_links import make_google_calendar_link, make_ics_content
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
+from zoho import normalize_event
 from db import (
     init_db,
     upsert_event,
     update_event,
-    get_event_by_zoho_uid,
     get_event_by_id,
     get_event_by_thread_id,
-    get_open_tracked_events,
     mark_event_cancelled,
     get_notifiable_rsvps,
     clear_confirmed_rsvps,
@@ -32,23 +28,21 @@ from db import (
     set_discord_event_id,
     mark_announced,
     set_announcement_message_id,
-    mark_reminder_sent,
-    get_events_due_for_morning_reminder,
     get_description_footer,
     set_description_footer,
     upsert_event_log,
     get_event_logs,
     set_reference_message_id,
+    set_match_maps,
+    set_reference_links,
+    get_crew_notice,
+    set_crew_notice,
+    set_crew_notice_message_id,
     set_production_notes,
     set_match_info,
     set_team_rosters,
     update_archive_at,
     mark_thread_archived,
-    get_threads_due_for_archive,
-    get_threads_not_yet_due,
-    get_events_currently_live,
-    get_current_presence_event_id,
-    set_current_presence_event_id,
     record_rsvp,
 )
 from dotenv import load_dotenv
@@ -58,16 +52,11 @@ FIRESIDE_ORANGE = 0xF4722B
 FIRESIDE_GREEN = 0x2ECC71
 CASTER_TARGET = 2
 MORNING_REMINDER_HOUR = 8
-ZOHO_TOKEN_SAFETY_MARGIN_SECONDS = 120  # refresh a couple minutes early rather than cutting it at the exact edge
 
 load_dotenv()
 init_db()
 
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
-ZOHO_CLIENT_ID = os.getenv("ZOHO_CLIENT_ID")
-ZOHO_CLIENT_SECRET = os.getenv("ZOHO_CLIENT_SECRET")
-ZOHO_REFRESH_TOKEN = os.getenv("ZOHO_REFRESH_TOKEN")
-ZOHO_CALENDAR_UID = os.getenv("ZOHO_CALENDAR_UID")
 RSVP_CHANNEL_ID = int(os.getenv("RSVP_CHANNEL_ID"))
 ANNOUNCE_CHANNEL_ID = int(os.getenv("ANNOUNCE_CHANNEL_ID"))
 DEFAULT_LOGO_URL = os.getenv("DEFAULT_LOGO_URL")
@@ -88,129 +77,6 @@ commands_synced = False
 # avoid double-attaching a handler to discord.py's own logger.
 discord.utils.setup_logging(root=True)
 logger = logging.getLogger("firesidecasts")
-
-_zoho_access_token = None
-_zoho_token_expires_at = None
-
-def get_zoho_access_token():
-    global _zoho_access_token, _zoho_token_expires_at
-    now = datetime.now(timezone.utc)
-    if _zoho_access_token is not None and _zoho_token_expires_at is not None and now < _zoho_token_expires_at:
-        return _zoho_access_token
-
-    resp = requests.post(
-        "https://accounts.zoho.com/oauth/v2/token",
-        data={
-            "refresh_token": ZOHO_REFRESH_TOKEN,
-            "client_id": ZOHO_CLIENT_ID,
-            "client_secret": ZOHO_CLIENT_SECRET,
-            "grant_type": "refresh_token",
-        },
-    )
-    data = resp.json()
-    if "access_token" not in data:
-        print("Zoho token exchange failed — raw response:", json.dumps(data, indent=2))
-
-    _zoho_access_token = data["access_token"]
-    _zoho_token_expires_at = now + timedelta(seconds=data["expires_in"] - ZOHO_TOKEN_SAFETY_MARGIN_SECONDS)
-    return _zoho_access_token
-
-def get_upcoming_zoho_events():
-    token = get_zoho_access_token()
-    now = datetime.utcnow()
-    later = now + timedelta(days=30)
-    range_param = json.dumps({
-        "start": now.strftime("%Y%m%dT%H%M%S") + "Z",
-        "end": later.strftime("%Y%m%dT%H%M%S") + "Z",
-    })
-    resp = requests.get(
-        f"https://calendar.zoho.com/api/v1/calendars/{ZOHO_CALENDAR_UID}/events",
-        headers={"Authorization": f"Zoho-oauthtoken {token}"},
-        params={"range": range_param},
-    )
-    data = resp.json()
-    if "events" not in data:
-        print("Unexpected Zoho response shape — no 'events' key:", json.dumps(data, indent=2))
-    raw_events = data.get("events", [])
-    return [e for e in raw_events if "title" in e]
-
-def normalize_event(raw_event):
-    dt = raw_event["dateandtime"]
-    start = datetime.strptime(dt["start"], "%Y%m%dT%H%M%S%z")
-    end = datetime.strptime(dt["end"], "%Y%m%dT%H%M%S%z")
-    return {
-        "uid": raw_event["uid"],
-        "title": raw_event["title"],
-        "start": start,
-        "end": end,
-        "last_modified_time": raw_event["lastmodifiedtime"],
-    }
-
-RESPONSE_EMOJI = {"confirm": "✅", "maybe": "👀", "unavailable": "❌"}
-RESPONSE_LABEL = {"confirm": "Confirmed", "maybe": "Maybe", "unavailable": "Not Available"}
-RESPONSE_STYLE = {
-    "confirm": discord.ButtonStyle.success,
-    "maybe": discord.ButtonStyle.secondary,
-    "unavailable": discord.ButtonStyle.danger,
-}
-RSVP_CUSTOM_ID_TEMPLATE = re.compile(r"^rsvp:(?P<response>confirm|maybe|unavailable):(?P<event_id>\d+)$")
-PRODUCER_CUSTOM_ID_TEMPLATE = re.compile(r"^claim_producer:(?P<event_id>\d+)$")
-ANNOUNCE_CUSTOM_ID_TEMPLATE = re.compile(r"^announce:(?P<event_id>\d+)$")
-
-class RSVPButton(discord.ui.DynamicItem[discord.ui.Button], template=RSVP_CUSTOM_ID_TEMPLATE):
-    def __init__(self, response, event_id):
-        self.response = response
-        self.event_id = event_id
-        super().__init__(
-            discord.ui.Button(
-                style=RESPONSE_STYLE[response],
-                label=RESPONSE_LABEL[response],
-                custom_id=f"rsvp:{response}:{event_id}",
-            )
-        )
-
-    @classmethod
-    async def from_custom_id(cls, interaction, item, match):
-        return cls(match["response"], int(match["event_id"]))
-
-    async def callback(self, interaction):
-        await handle_rsvp_click(interaction, self.event_id, self.response)
-
-class ProducerButton(discord.ui.DynamicItem[discord.ui.Button], template=PRODUCER_CUSTOM_ID_TEMPLATE):
-    def __init__(self, event_id, claimed=False):
-        self.event_id = event_id
-        super().__init__(
-            discord.ui.Button(
-                style=discord.ButtonStyle.secondary if claimed else discord.ButtonStyle.primary,
-                label="🎥 Producing" if claimed else "🎥 I'll Produce This",
-                custom_id=f"claim_producer:{event_id}",
-            )
-        )
-
-    @classmethod
-    async def from_custom_id(cls, interaction, item, match):
-        return cls(int(match["event_id"]))
-
-    async def callback(self, interaction):
-        await handle_producer_click(interaction, self.event_id)
-
-class AnnounceButton(discord.ui.DynamicItem[discord.ui.Button], template=ANNOUNCE_CUSTOM_ID_TEMPLATE):
-    def __init__(self, event_id, announced=False):
-        self.event_id = event_id
-        super().__init__(
-            discord.ui.Button(
-                style=discord.ButtonStyle.secondary if announced else discord.ButtonStyle.primary,
-                label="🔄 Update Announcement" if announced else "📢 Announce Stream",
-                custom_id=f"announce:{event_id}",
-            )
-        )
-
-    @classmethod
-    async def from_custom_id(cls, interaction, item, match):
-        return cls(int(match["event_id"]))
-
-    async def callback(self, interaction):
-        await handle_announce_click(interaction, self.event_id)
 
 def format_producer_line(event_row):
     producer_id = event_row["producer_discord_id"]
@@ -583,6 +449,7 @@ def build_hub_core_text(event_row, roster_line):
         format_match_info_block(event_row),
         roster_line,
         note or "",
+        event_row["reference_links"] or "",
         format_logs_section(event_row["id"]),
     ]
     return "\n\n".join(part for part in parts if part)
@@ -614,7 +481,10 @@ def build_announcement_text(event_row):
 
     match_link = event_row["match_link"]
     if match_link:
-        lines.append(f"📅 {match_link}")
+        lines.append(f"🗓️ {match_link}")
+
+    if event_row["match_maps"]:
+        lines.append(f"🗺️ {event_row['match_maps']}")
 
     lines.append(f"📺 {resolve_stream_link(event_row)}")
 
@@ -685,6 +555,8 @@ async def handle_announce_click(interaction, event_id):
     else:
         await interaction.followup.send("Couldn't find this stream's data anymore.", ephemeral=True)
 
+from buttons import RESPONSE_EMOJI, RESPONSE_LABEL, RSVPButton, ProducerButton, AnnounceButton
+
 def build_reference_box_text(event_row):
     start = datetime.fromisoformat(event_row["start_time"])
     roster = get_confirmed_roster(event_row["id"])
@@ -701,6 +573,16 @@ def build_reference_box_text(event_row):
     if event_row["production_notes"]:
         lines.append("")
         lines.append(event_row["production_notes"])
+    if event_row["match_maps"]:
+        lines.append("")
+        lines.append(f"🗺️ **Maps:** {event_row['match_maps']}")
+    if event_row["match_vetoes"]:
+        lines.append("")
+        lines.append(f"**Vetoes:** {event_row['match_vetoes']}")
+    if event_row["reference_links"]:
+        lines.append("")
+        lines.append("🔗 **Links**")
+        lines.append(event_row["reference_links"])
     lines.append("")
     lines.append("📋 **Logs**")
     lines.append(format_logs_section(event_row["id"]) or "(none yet)")
@@ -748,11 +630,21 @@ async def refresh_reference_box(event_id):
         return
     await rebuild_reference_box(thread, event_id)
 
+def build_crew_notice_layout(text):
+    view = discord.ui.LayoutView(timeout=None)
+    view.add_item(discord.ui.Container(discord.ui.TextDisplay(text)))
+    return view
+
+async def post_crew_notice(thread, event_id):
+    msg = await thread.send(view=build_crew_notice_layout(get_crew_notice()))
+    set_crew_notice_message_id(event_id, msg.id)
+
 async def create_event_thread(msg, event_id, event):
     thread = await msg.create_thread(name=event["title"][:100], auto_archive_duration=10080)
     archive_at = event["end"] + timedelta(days=3)
     set_thread_info(event_id, thread.id, None, archive_at)
     await rebuild_reference_box(thread, event_id)
+    await post_crew_notice(thread, event_id)
 
 async def sync_roster(event_row):
     thread_id = event_row["thread_id"]
@@ -866,6 +758,8 @@ async def handle_event_cancellation(channel, event_row):
 
     if event_row["discord_event_id"] is not None:
         await cancel_discord_scheduled_event(channel.guild, event_row["discord_event_id"])
+
+from scheduler import poll_zoho, archive_threads, send_morning_reminders, update_streaming_presence
 
 @tree.command(name="set-thumbnail", description="Set (or clear) this stream's RSVP thumbnail image")
 @app_commands.describe(url="Image URL to use as the thumbnail — omit to reset to the default logo")
@@ -985,6 +879,85 @@ async def set_match_info_command(interaction: discord.Interaction):
         return
 
     await interaction.response.send_modal(MatchInfoModal(event_row["id"], event_row))
+
+async def handle_maps_submit(interaction, event_id, match_maps, match_vetoes):
+    await interaction.response.defer(ephemeral=True)
+    set_match_maps(event_id, match_maps, match_vetoes)
+    await refresh_reference_box(event_id)
+    await interaction.followup.send("Maps and vetoes saved.", ephemeral=True)
+
+class MapsModal(discord.ui.Modal, title="Maps & Vetoes"):
+    match_maps = discord.ui.TextInput(
+        label="Maps", style=discord.TextStyle.short, required=False, max_length=200,
+        placeholder="e.g. Product, Sunshine, Gullywash",
+    )
+    match_vetoes = discord.ui.TextInput(
+        label="Vetoes", style=discord.TextStyle.paragraph, required=False, max_length=4000,
+        placeholder="Veto log/process",
+    )
+
+    def __init__(self, event_id, event_row):
+        super().__init__()
+        self.event_id = event_id
+        self.match_maps.default = event_row["match_maps"] or ""
+        self.match_vetoes.default = event_row["match_vetoes"] or ""
+
+    async def on_submit(self, interaction):
+        await handle_maps_submit(interaction, self.event_id, self.match_maps.value, self.match_vetoes.value)
+
+@tree.command(name="set-maps", description="Set this stream's map list and veto log")
+async def set_maps_command(interaction: discord.Interaction):
+    if PRODUCER_ROLE_ID not in [role.id for role in interaction.user.roles]:
+        await interaction.response.send_message("You need the Producer role to do this.", ephemeral=True)
+        return
+
+    if not isinstance(interaction.channel, discord.Thread):
+        await interaction.response.send_message("Run this inside a stream's RSVP thread.", ephemeral=True)
+        return
+
+    event_row = get_event_by_thread_id(interaction.channel.id)
+    if event_row is None:
+        await interaction.response.send_message("Couldn't find the stream this thread belongs to.", ephemeral=True)
+        return
+
+    await interaction.response.send_modal(MapsModal(event_row["id"], event_row))
+
+async def handle_links_submit(interaction, event_id, reference_links):
+    await interaction.response.defer(ephemeral=True)
+    set_reference_links(event_id, reference_links)
+    await refresh_reference_box(event_id)
+    await interaction.followup.send("Reference links saved.", ephemeral=True)
+
+class LinksModal(discord.ui.Modal, title="Reference Links"):
+    reference_links = discord.ui.TextInput(
+        label="Links", style=discord.TextStyle.paragraph, required=False, max_length=4000,
+        placeholder="Event: https://tf.gg/...\nTF2Esports: https://tf2esports.com/...",
+    )
+
+    def __init__(self, event_id, event_row):
+        super().__init__()
+        self.event_id = event_id
+        self.reference_links.default = event_row["reference_links"] or ""
+
+    async def on_submit(self, interaction):
+        await handle_links_submit(interaction, self.event_id, self.reference_links.value)
+
+@tree.command(name="set-links", description="Set this stream's reference links")
+async def set_links_command(interaction: discord.Interaction):
+    if PRODUCER_ROLE_ID not in [role.id for role in interaction.user.roles]:
+        await interaction.response.send_message("You need the Producer role to do this.", ephemeral=True)
+        return
+
+    if not isinstance(interaction.channel, discord.Thread):
+        await interaction.response.send_message("Run this inside a stream's RSVP thread.", ephemeral=True)
+        return
+
+    event_row = get_event_by_thread_id(interaction.channel.id)
+    if event_row is None:
+        await interaction.response.send_message("Couldn't find the stream this thread belongs to.", ephemeral=True)
+        return
+
+    await interaction.response.send_modal(LinksModal(event_row["id"], event_row))
 
 async def handle_team_roster_submit(interaction, event_id, team_a_roster, team_b_roster):
     await interaction.response.defer(ephemeral=True)
@@ -1132,6 +1105,31 @@ async def set_description_footer_command(interaction: discord.Interaction):
 
     await interaction.response.send_modal(FooterModal(get_description_footer()))
 
+class CrewNoticeModal(discord.ui.Modal, title="Crew Notice"):
+    text = discord.ui.TextInput(
+        label="Notice",
+        style=discord.TextStyle.paragraph,
+        max_length=4000,
+        required=False,
+        placeholder="Master alias config link, casting standards link, standing instructions, etc.",
+    )
+
+    def __init__(self, current_text):
+        super().__init__()
+        self.text.default = current_text or ""
+
+    async def on_submit(self, interaction):
+        set_crew_notice(self.text.value)
+        await interaction.response.send_message("Crew notice updated.", ephemeral=True)
+
+@tree.command(name="set-crew-notice", description="Set the org-wide crew notice posted in every stream thread")
+async def set_crew_notice_command(interaction: discord.Interaction):
+    if PRODUCER_ROLE_ID not in [role.id for role in interaction.user.roles]:
+        await interaction.response.send_message("You need the Producer role to do this.", ephemeral=True)
+        return
+
+    await interaction.response.send_modal(CrewNoticeModal(get_crew_notice()))
+
 @client.event
 async def on_ready():
     print(f"Logged in as {client.user}")
@@ -1149,155 +1147,3 @@ async def on_ready():
     if not update_streaming_presence.is_running():
         update_streaming_presence.start()
 
-@tasks.loop(seconds=30)
-async def poll_zoho():
-    try:
-        raw_events = get_upcoming_zoho_events()
-        channel = client.get_channel(RSVP_CHANNEL_ID)
-        seen_uids = set()
-        changes = 0
-        for raw_event in raw_events:
-            zoho_uid = raw_event.get("uid")
-            if zoho_uid is None:
-                print("Unexpected shape — no 'uid' field:", json.dumps(raw_event, indent=2))
-                continue
-            seen_uids.add(zoho_uid)
-
-            try:
-                event_row = get_event_by_zoho_uid(zoho_uid)
-                if event_row is None:
-                    print("New Zoho event:", json.dumps(raw_event, indent=2))
-                    await post_rsvp_call(channel, raw_event)
-                    changes += 1
-                elif raw_event.get("lastmodifiedtime") != event_row["last_modified_time"]:
-                    print("Changed Zoho event:", json.dumps(raw_event, indent=2))
-                    await handle_event_edit(channel, event_row, raw_event)
-                    changes += 1
-            except Exception:
-                print(f"Failed to process Zoho event uid={zoho_uid}:")
-                print(traceback.format_exc())
-
-        for event_row in get_open_tracked_events():
-            if event_row["zoho_uid"] not in seen_uids:
-                try:
-                    print(f"Cancelled Zoho event: {json.dumps(dict(event_row), indent=2, default=str)}")
-                    await handle_event_cancellation(channel, event_row)
-                    changes += 1
-                except Exception:
-                    print(f"Failed to process cancellation for event uid={event_row['zoho_uid']}:")
-                    print(traceback.format_exc())
-
-        if changes == 0:
-            logger.info(f"Poll: {len(raw_events)} event(s) checked, no changes")
-    except Exception:
-        print("poll_zoho crashed:")
-        print(traceback.format_exc())
-
-@poll_zoho.before_loop
-async def before_poll_zoho():
-    await client.wait_until_ready()
-
-@tasks.loop(minutes=30)
-async def archive_threads():
-    try:
-        for event_row in get_threads_due_for_archive():
-            try:
-                thread = await client.fetch_channel(event_row["thread_id"])
-                await thread.edit(archived=True)
-            except discord.NotFound:
-                print(f"Thread {event_row['thread_id']} for event {event_row['id']} already gone — marking archived anyway")
-            except Exception:
-                print(f"Failed to archive thread for event {event_row['id']}:")
-                print(traceback.format_exc())
-                continue
-            mark_thread_archived(event_row["id"])
-
-        for event_row in get_threads_not_yet_due():
-            try:
-                thread = await client.fetch_channel(event_row["thread_id"])
-                if thread.archived:
-                    await thread.edit(archived=False)
-            except discord.NotFound:
-                print(f"Thread {event_row['thread_id']} for event {event_row['id']} not found while checking premature archive")
-            except Exception:
-                print(f"Failed to check/un-archive thread for event {event_row['id']}:")
-                print(traceback.format_exc())
-    except Exception:
-        print("archive_threads crashed:")
-        print(traceback.format_exc())
-
-@archive_threads.before_loop
-async def before_archive_threads():
-    await client.wait_until_ready()
-
-@tasks.loop(minutes=5)
-async def send_morning_reminders():
-    try:
-        for event_row in get_events_due_for_morning_reminder(MORNING_REMINDER_HOUR):
-            try:
-                roster = get_confirmed_roster(event_row["id"])
-                recipient_ids = set(roster["✅"]) | set(roster["👀"])
-                if event_row["producer_discord_id"] is not None:
-                    recipient_ids.add(event_row["producer_discord_id"])
-
-                for user_id in recipient_ids:
-                    user = await resolve_user(user_id)
-                    if user is None:
-                        continue
-                    await send_cast_reminder_dm(user, event_row)
-
-                mark_reminder_sent(event_row["id"])
-            except Exception:
-                print(f"Failed to send morning reminder for event {event_row['id']}:")
-                print(traceback.format_exc())
-    except Exception:
-        print("send_morning_reminders crashed:")
-        print(traceback.format_exc())
-
-@send_morning_reminders.before_loop
-async def before_send_morning_reminders():
-    await client.wait_until_ready()
-
-_presence_synced_since_connect = False
-
-@tasks.loop(minutes=5)
-async def update_streaming_presence():
-    """Decorative status indicator, not a formal notification — approximate
-    timing is fine. current_event_id is persisted so a restart doesn't lose
-    track of an active presence that still needs reverting later, but the
-    actual Discord presence itself resets on every fresh connection, so the
-    first tick after each process start always re-applies it regardless of
-    whether the DB value already matches — otherwise a restart during an
-    active stream would leave the bot showing no presence at all until the
-    underlying event happened to change."""
-    global _presence_synced_since_connect
-    try:
-        live_events = get_events_currently_live()
-        current_id = get_current_presence_event_id()
-
-        if live_events:
-            live_events.sort(key=lambda e: datetime.fromisoformat(e["start_time"]), reverse=True)
-            chosen = live_events[0]
-            if current_id != chosen["id"] or not _presence_synced_since_connect:
-                set_current_presence_event_id(chosen["id"])
-                title = resolve_heading_title(chosen)
-                await client.change_presence(
-                    activity=discord.Streaming(name=title, url=resolve_stream_link(chosen))
-                )
-                logger.info(f"Presence: now showing {title}")
-        else:
-            if current_id is not None or not _presence_synced_since_connect:
-                set_current_presence_event_id(None)
-                await client.change_presence(activity=None)
-                logger.info("Presence: no live event")
-
-        _presence_synced_since_connect = True
-    except Exception:
-        print("update_streaming_presence crashed:")
-        print(traceback.format_exc())
-
-@update_streaming_presence.before_loop
-async def before_update_streaming_presence():
-    await client.wait_until_ready()
-
-client.run(DISCORD_TOKEN, log_handler=None)
