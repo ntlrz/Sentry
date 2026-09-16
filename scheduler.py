@@ -1,6 +1,7 @@
 import json
 import traceback
 import discord
+import sentry_sdk
 from datetime import datetime
 from discord.ext import tasks
 
@@ -59,6 +60,7 @@ async def poll_zoho():
             except Exception:
                 print(f"Failed to process Zoho event uid={zoho_uid}:")
                 print(traceback.format_exc())
+                sentry_sdk.capture_exception()
 
         for event_row in get_open_tracked_events():
             if event_row["zoho_uid"] not in seen_uids:
@@ -69,12 +71,14 @@ async def poll_zoho():
                 except Exception:
                     print(f"Failed to process cancellation for event uid={event_row['zoho_uid']}:")
                     print(traceback.format_exc())
+                    sentry_sdk.capture_exception()
 
         if changes == 0:
             logger.info(f"Poll: {len(raw_events)} event(s) checked, no changes")
     except Exception:
         print("poll_zoho crashed:")
         print(traceback.format_exc())
+        sentry_sdk.capture_exception()
 
 @poll_zoho.before_loop
 async def before_poll_zoho():
@@ -92,6 +96,7 @@ async def archive_threads():
             except Exception:
                 print(f"Failed to archive thread for event {event_row['id']}:")
                 print(traceback.format_exc())
+                sentry_sdk.capture_exception()
                 continue
             mark_thread_archived(event_row["id"])
 
@@ -105,9 +110,11 @@ async def archive_threads():
             except Exception:
                 print(f"Failed to check/un-archive thread for event {event_row['id']}:")
                 print(traceback.format_exc())
+                sentry_sdk.capture_exception()
     except Exception:
         print("archive_threads crashed:")
         print(traceback.format_exc())
+        sentry_sdk.capture_exception()
 
 @archive_threads.before_loop
 async def before_archive_threads():
@@ -133,9 +140,11 @@ async def send_morning_reminders():
             except Exception:
                 print(f"Failed to send morning reminder for event {event_row['id']}:")
                 print(traceback.format_exc())
+                sentry_sdk.capture_exception()
     except Exception:
         print("send_morning_reminders crashed:")
         print(traceback.format_exc())
+        sentry_sdk.capture_exception()
 
 @send_morning_reminders.before_loop
 async def before_send_morning_reminders():
@@ -178,6 +187,7 @@ async def update_streaming_presence():
     except Exception:
         print("update_streaming_presence crashed:")
         print(traceback.format_exc())
+        sentry_sdk.capture_exception()
 
 @update_streaming_presence.before_loop
 async def before_update_streaming_presence():
