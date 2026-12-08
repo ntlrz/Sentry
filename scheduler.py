@@ -74,7 +74,9 @@ async def poll_zoho():
                     sentry_sdk.capture_exception()
 
         if changes == 0:
-            logger.info(f"Poll: {len(raw_events)} event(s) checked, no changes")
+            # Keep the heartbeat available for troubleshooting without filling
+            # journald during normal INFO-level operation.
+            logger.debug(f"Poll: {len(raw_events)} event(s) checked, no changes")
     except Exception:
         print("poll_zoho crashed:")
         print(traceback.format_exc())
